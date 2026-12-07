@@ -12,9 +12,12 @@
 //    tails are appended to the solution),
 //  - a D4h canonical twist/slice table (generic, generated offline by our
 //    own BFS, brotli+base64 embedded) strengthens the phase-1 bound,
-//  - search effort budgeted by node count (74M-node pool across the set,
-//    7-8M per cube), never by the clock, so two runs on the same set
-//    write byte-identical answers.
+//  - two-pass set search: a 72M-node first pass over the set, then a
+//    second pass spending 1.5M extra nodes on each cube still at 19+
+//    moves, on rotated views at phase-1 depth exactly 13 with reversed
+//    move order (incumbents retained, so no cube can get worse),
+//  - search effort budgeted by node count, never by the clock, so two
+//    runs on the same set write byte-identical answers.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -420,6 +423,17 @@ const AL1_MOVES = new Int8Array(7 * 18), AL1_FACES = new Int8Array(7 * 18), AL1_
   AL1_START[7] = o;
 }
 let ctxCubie = null, ctxPath = null, ctxSol = null, ctxMapBack = null, ctxD1 = 0;
+let ctxReverse = false, ctxRot = 0;
+const AL1_MOVES_REV = new Int8Array(7 * 18), AL1_FACES_REV = new Int8Array(7 * 18);
+{
+  for (let i = 0; i < 7; i++) {
+    const a = AL1_START[i], b = AL1_START[i + 1];
+    for (let k = 0; k < b - a; k++) {
+      AL1_MOVES_REV[a + k] = AL1_MOVES[b - 1 - k];
+      AL1_FACES_REV[a + k] = AL1_FACES[b - 1 - k];
+    }
+  }
+}
 const ALLOWED2 = [];
 for (let prev = -1; prev < 6; prev++) {
   const list = [];
@@ -477,6 +491,7 @@ function phase2(cp, ep, sp, limit, depth, prevFace, out, outStart) {
 // exists in this view), false if the budget ran out first.
 function searchView(cubie, mapBack, opts = {}) {
   curTailLen = opts.tailLen ?? 0;
+  ctxReverse = !!opts.reverse; ctxRot = opts.rot ?? 0;
   const twist0 = twistCoord(cubie.co);
   const flip0 = flipCoord(cubie.eo);
   const slice0 = sliceCoord(cubie.ep);
@@ -547,9 +562,13 @@ function phase1(twist, flip, slice, depth, prevFace) {
   if (--nodesLeft < 0) throw BUDGET_EXCEEDED;
   const rem = d1 - depth - 1;
   const tBase = twist * 18, fBase = flip * 18, sBase = slice * 18;
+  const aStart = AL1_START[prevFace + 1];
   const aEnd = AL1_START[prevFace + 2];
-  for (let ai = AL1_START[prevFace + 1]; ai < aEnd; ai++) {
-    const m = AL1_MOVES[ai];
+  const movesArr = ctxReverse ? AL1_MOVES_REV : AL1_MOVES;
+  const facesArr = ctxReverse ? AL1_FACES_REV : AL1_FACES;
+  if (ctxRot === 0) {
+    for (let ai = aStart; ai < aEnd; ai++) {
+    const m = movesArr[ai];
     const nt = twistMove[tBase + m];
     const nf = flipMove[fBase + m];
     const ns = sliceMove[sBase + m];
@@ -560,7 +579,25 @@ function phase1(twist, flip, slice, depth, prevFace) {
       if (stv === rem && rem >= 3) { const pk = packedCS[nt * 495 + ns], sg = pk >>> 24;
         if (tDiffTab[(pk & 0xffffff) + (gPT[sg * 2048 + nf] ^ qmaskT[sg * 495 + ns])] > 0) continue; } }
     path[depth] = m;
-    phase1(nt, nf, ns, depth + 1, AL1_FACES[ai]);
+    phase1(nt, nf, ns, depth + 1, facesArr[ai]);
+    }
+  } else {
+    const aLen = aEnd - aStart;
+    for (let k = 0; k < aLen; k++) {
+      const ai = aStart + ((k + ctxRot) % aLen);
+    const m = movesArr[ai];
+    const nt = twistMove[tBase + m];
+    const nf = flipMove[fBase + m];
+    const ns = sliceMove[sBase + m];
+    { const ix = nt * 2048 + nf; if (((pruneTF4[ix >> 1] >> ((ix & 1) * 4)) & 15) > rem) continue; }
+    { const ix = ns * 2048 + nf; if (((pruneSF4[ix >> 1] >> ((ix & 1) * 4)) & 15) > rem) continue; }
+    { const ix = ns * 2187 + nt; const stv = (pruneST4[ix >> 1] >> ((ix & 1) * 4)) & 15;
+      if (stv > rem) continue;
+      if (stv === rem && rem >= 3) { const pk = packedCS[nt * 495 + ns], sg = pk >>> 24;
+        if (tDiffTab[(pk & 0xffffff) + (gPT[sg * 2048 + nf] ^ qmaskT[sg * 495 + ns])] > 0) continue; } }
+    path[depth] = m;
+    phase1(nt, nf, ns, depth + 1, facesArr[ai]);
+    }
   }
 }
 
@@ -626,13 +663,14 @@ for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) if (b !== a) {
 const NODE_BUDGET_PER_CUBE = 8000000;
 const CAP1 = 250000, CAP2 = 900000, CAP3 = 30000, CAP4 = 200000, N4 = 60, CAP2B = 150000;
 
-export function solveFacelets(s, budget = NODE_BUDGET_PER_CUBE) {
+export let lastNodesUsed = 0;
+export function solveFacelets(s, budget = NODE_BUDGET_PER_CUBE, opts = {}) {
   initT();
   initTables();
   const cubie = parseFacelets(s);
   if (!cubie) return null;
   if (s === SOLVED) return [];
-  bestMoves = null;
+  bestMoves = opts.incumbent ? opts.incumbent.slice() : null;
   nodesLeft = budget;
   // Per-view budget slices: the first view must produce an incumbent, later
   // views only hunt for strictly shorter solutions.
@@ -662,10 +700,14 @@ export function solveFacelets(s, budget = NODE_BUDGET_PER_CUBE) {
     searchView(view.cubie, view.mapBack, opts);
     nodesLeft = saved - (use - Math.max(nodesLeft, 0));
   };
+  const CAPS = opts.caps ?? {};
+  const cap1 = CAPS.CAP1 ?? CAP1, cap2 = CAPS.CAP2 ?? CAP2, cap3 = CAPS.CAP3 ?? CAP3,
+        cap4 = CAPS.CAP4 ?? CAP4, n4 = CAPS.N4 ?? N4, cap2b = CAPS.CAP2B ?? CAP2B;
+  if (opts.plan !== 'extra') {
   // Stage 1: exhaustive phase-1 depth <= 11 in all six views (fast incumbent).
-  for (const view of views) runView(view, CAP1, { maxD1: 11 });
+  for (const view of views) runView(view, cap1, { maxD1: 11 });
   // Stage 2: phase-1 depth exactly 12 in the six base views.
-  for (const view of views) runView(view, CAP2, { onlyD1: 12 });
+  if (!opts.stage2Last) for (const view of views) runView(view, cap2, { onlyD1: 12 });
 
   // Stage 3: one-move premoves in all six views, ranked by phase-1 lower
   // bound, phase-1 depth <= 11.
@@ -678,7 +720,7 @@ export function solveFacelets(s, budget = NODE_BUDGET_PER_CUBE) {
     }
   }
   premoveViews.sort((a, b) => a.lb - b.lb);
-  for (const view of premoveViews) runView(view, CAP3, { maxD1: 11, tailLen: 1 });
+  for (const view of premoveViews) runView(view, cap3, { maxD1: 11, tailLen: 1 });
   // Stage 2b: remaining 42 rotated views (DFS-truncation diversity).
   const extraViews = [];
   for (const R of ROT24) {
@@ -693,7 +735,7 @@ export function solveFacelets(s, budget = NODE_BUDGET_PER_CUBE) {
         const face = faceMap[(m / 3) | 0]; const power = m % 3;
         return face * 3 + (power === 1 ? 1 : 2 - power); }) });
   }
-  for (const view of extraViews) runView(view, CAP2B, { onlyD1: 12 });
+  for (const view of extraViews) runView(view, cap2b, { onlyD1: 12 });
   // Stage 4: two-move premoves (identity + inverse frames), ranked by
   // phase-1 lower bound, phase-1 depth exactly 12.
   const premove2Views = [];
@@ -709,8 +751,128 @@ export function solveFacelets(s, budget = NODE_BUDGET_PER_CUBE) {
     }
   }
   premove2Views.sort((a, b) => a.lb - b.lb);
-  for (const view of premove2Views.slice(0, N4)) runView(view, CAP4, { onlyD1: 12, tailLen: 2 });
+  for (const view of premove2Views.slice(0, n4)) runView(view, cap4, { onlyD1: 12, tailLen: 2 });
+  if (opts.stage2Last) for (const view of views) runView(view, cap2, { onlyD1: 12 });
+
+  } else {
+    // ---- fourth-round extra diversity stages (incumbent already set) ----
+    const want = (name) => !opts.stages || opts.stages.includes(name);
+    const mkExtraViews = () => {
+      const out = [];
+      for (const R of ROT24) {
+        if (ROTATIONS.some(Q => Q.every((v, i) => v === R[i]))) continue;
+        const vs = viewFacelets(s, R);
+        const faceMap = viewMoveMap(R);
+        out.push({ cubie: parseFacelets(vs),
+          mapBack: (moves) => moves.map((m) => faceMap[(m / 3) | 0] * 3 + (m % 3)) });
+        const inv = invertCubie(parseFacelets(vs));
+        out.push({ cubie: inv,
+          mapBack: (moves) => moves.slice().reverse().map((m) => {
+            const face = faceMap[(m / 3) | 0]; const power = m % 3;
+            return face * 3 + (power === 1 ? 1 : 2 - power); }) });
+      }
+      return out;
+    };
+    const lbOf = (cubie) => prune1(twistCoord(cubie.co), flipCoord(cubie.eo), sliceCoord(cubie.ep));
+    if (want('D')) { // one-move premoves at phase-1 depth exactly 12
+      const pv = [];
+      for (const view of views) for (let pm = 0; pm < 18; pm++) {
+        const cubie = composeCubie(MOVE[pm], view.cubie);
+        pv.push({ cubie, lb: lbOf(cubie), mapBack: (moves) => view.mapBack([...moves, pm]) });
+      }
+      pv.sort((a, b) => a.lb - b.lb);
+      for (const view of pv.slice(0, 54)) runView(view, 150000, { onlyD1: 12, tailLen: 1 });
+    }
+    if (want('C')) { // rotated views at phase-1 depth <= 11
+      for (const view of mkExtraViews()) runView(view, 100000, { maxD1: 11 });
+    }
+    if (want('A')) { // two-move premoves in all six base views
+      const pv = [];
+      for (const view of views) for (let pm = 0; pm < 18; pm++) for (let qm = 0; qm < 18; qm++) {
+        const pf = (pm / 3) | 0, qf = (qm / 3) | 0;
+        if (qf === pf || qf === pf - 3) continue;
+        const cubie = composeCubie(composeCubie(MOVE[pm], MOVE[qm]), view.cubie);
+        pv.push({ cubie, lb: lbOf(cubie), mapBack: (moves) => view.mapBack([...moves, pm, qm]) });
+      }
+      pv.sort((a, b) => a.lb - b.lb);
+      for (const view of pv.slice(0, 120)) runView(view, 150000, { onlyD1: 12, tailLen: 2 });
+    }
+    if (want('F')) { // rotated views, reversed move order
+      for (const view of mkExtraViews()) runView(view, 150000, { onlyD1: 12, reverse: true });
+    }
+    if (want('B')) { // three-move premoves, identity + inverse frames
+      const pv = [];
+      for (const view of views.slice(0, 2))
+        for (let pm = 0; pm < 18; pm++) for (let qm = 0; qm < 18; qm++) {
+          const pf = (pm / 3) | 0, qf = (qm / 3) | 0;
+          if (qf === pf || qf === pf - 3) continue;
+          for (let rm = 0; rm < 18; rm++) {
+            const rf = (rm / 3) | 0;
+            if (rf === qf || rf === qf - 3) continue;
+            const cubie = composeCubie(composeCubie(composeCubie(MOVE[pm], MOVE[qm]), MOVE[rm]), view.cubie);
+            pv.push({ cubie, lb: lbOf(cubie), mapBack: (moves) => view.mapBack([...moves, pm, qm, rm]) });
+          }
+        }
+      pv.sort((a, b) => a.lb - b.lb);
+      for (const view of pv.slice(0, 80)) runView(view, 150000, { onlyD1: 12, tailLen: 3 });
+    }
+    if (want('H')) { // base views, phase-1 depth exactly 13 (late G1 entry)
+      for (const view of views) runView(view, 500000, { onlyD1: 13 });
+    }
+    if (want('I')) { // rotated views, phase-1 depth exactly 13
+      for (const view of mkExtraViews()) runView(view, 150000, { onlyD1: 13 });
+    }
+    if (want('J')) { // rotated views, depth 13, reversed move order
+      for (const view of mkExtraViews()) runView(view, 150000, { onlyD1: 13, reverse: true });
+    }
+    if (want('K')) { // rotated views, depth 13, rotated move order
+      for (const view of mkExtraViews()) runView(view, 150000, { onlyD1: 13, rot: 5 });
+    }
+    if (want('E')) { // base views, reversed move order, deeper caps
+      for (const view of views) runView(view, 500000, { onlyD1: 12, reverse: true });
+    }
+    if (want('G')) { // base views, rotated move order (hash-seeded probe)
+      let h = 0; for (let i = 0; i < s.length; i++) h = (Math.imul(h, 31) + s.charCodeAt(i)) | 0;
+      const rot = 1 + (Math.abs(h) % 11);
+      for (const view of views) runView(view, 500000, { onlyD1: 12, rot });
+    }
+  }
+  lastNodesUsed = budget - Math.max(nodesLeft, 0);
   return bestMoves;
+}
+
+
+// Two-pass set solver (fourth round): pass 1 is the submitted solver with
+// its 74M-node pool; pass 2 spends a further deterministic pool only on
+// hard cubes (solution length >= 18), longest first, on rotated-view
+// phase-1-depth-13 searches (reversed move order, then normal order for
+// the longest). Incumbents are retained, so no cube can get worse.
+export function solveSet(faceletsList, cfg = {}) {
+  initT(); initTables();
+  const n = faceletsList.length;
+  const sols = new Array(n);
+  let pool = cfg.pool1 ?? 72000000;
+  const capLo = Math.round(pool / n) - 500000, capHi = capLo + 1000000;
+  for (let idx = 0; idx < n; idx++) {
+    const rem = n - idx;
+    const budget = Math.min(capHi, Math.max(capLo, pool - capLo * (rem - 1)));
+    pool -= budget;
+    sols[idx] = solveFacelets(faceletsList[idx], budget) ?? [];
+  }
+  const order = sols.map((sol, i) => [sol.length, i])
+    .filter(([len]) => len >= (cfg.jMinLen ?? 19))
+    .sort((a, b) => b[0] - a[0] || a[1] - b[1])
+    .map(([, i]) => i);
+  for (const i of order) {
+    sols[i] = solveFacelets(faceletsList[i], cfg.jBudget ?? 1500000,
+      { plan: 'extra', stages: ['J'], incumbent: sols[i] }) ?? sols[i];
+  }
+  for (const i of order) {
+    if (sols[i].length < (cfg.iMinLen ?? 99)) continue;
+    sols[i] = solveFacelets(faceletsList[i], cfg.iBudget ?? 1500000,
+      { plan: 'extra', stages: ['I'], incumbent: sols[i] }) ?? sols[i];
+  }
+  return sols;
 }
 
 export const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
@@ -723,17 +885,11 @@ if (isMain) {
   const O = '/output';
   initTables();
   const ids = readdirSync(I).sort();
-  // Deterministic global node pool: 74M nodes across the set, at most 8M
-  // and at least 7M per cube, so total runtime stays bounded regardless
-  // of which cubes are hard. Position-based only; never the clock.
-  let pool = 74000000;
+  const facelets = ids.map((id) => readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
+  const allMoves = solveSet(facelets);
   for (let idx = 0; idx < ids.length; idx++) {
     const id = ids[idx];
-    const rem = ids.length - idx;
-    const budget = Math.min(8000000, Math.max(7000000, pool - 7000000 * (rem - 1)));
-    pool -= budget;
-    const s = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
-    const moves = solveFacelets(s, budget) ?? [];
+    const moves = allMoves[idx] ?? [];
     mkdirSync(join(O, id), { recursive: true });
     writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
   }
